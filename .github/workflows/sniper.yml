@@ -39,6 +39,7 @@ jobs:
           FREELANCER_OAUTH_TOKEN: ${{ secrets.FREELANCER_OAUTH_TOKEN }}
           REQUIRE_PAYMENT_OR_DEPOSIT: "true"
           GEMINI_MODEL: gemini-2.5-flash
+          MIN_AI_SCORE: "7"
           MAX_BIDS: "25"
           MAX_BIDS_WITH_TRAP: "50"
           MAX_AGE_MINUTES: "45"

@@ -58,7 +58,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 FREELANCER_OAUTH_TOKEN = os.getenv("FREELANCER_OAUTH_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-MIN_AI_SCORE = int(os.getenv("MIN_AI_SCORE", "6"))
+MIN_AI_SCORE = int(os.getenv("MIN_AI_SCORE", "7"))
 
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "90"))
 MAX_BIDS = int(os.getenv("MAX_BIDS", "25"))
@@ -378,8 +378,8 @@ def generate_ai_eval_and_draft(
         '{"win_score": <int 1-10>, "verdict": "<max 12 words explaining fit/risk>", "proposal": "<65-90 word proposal>"}\n\n'
         "SCORING RULES for win_score:\n"
         "- 8-10: Clear Python/AI/Scraping/Bot/API/QA scope, sane budget, realistic deliverable, non-scam.\n"
-        "- 6-7: Decent match with minor ambiguity.\n"
-        "- 1-5: Scam/homework/impossible budget (e.g. $20 full SaaS)/off-stack (WordPress/iOS/hardware/graphic design).\n\n"
+        "- 7: Solid match in Amir's stack with fair budget and no free-work trap.\n"
+        "- 1-6: Scam/homework/free-work trap/impossible budget (e.g. $20 full SaaS)/vague/off-stack (WordPress/iOS/hardware/graphic design).\n\n"
         "PROPOSAL STRICT RULES:\n"
         f"{trap_rule}"
         "- Total length: 65 to 90 words MAX. Short, natural, human tone.\n"
@@ -724,9 +724,10 @@ def send_telegram_alert(text_html: str, project_url: str | None = None) -> None:
 def process_telegram_commands(conn: sqlite3.Connection) -> bool:
     """Reads commands sent by Amir from Telegram (/pause, /resume, /maxbids N, /maxage N, /verified on|off, /status).
     Returns True if bot is currently paused."""
-    global MAX_BIDS, MAX_AGE_MINUTES, REQUIRE_PAYMENT_OR_DEPOSIT
+    global MAX_BIDS, MAX_AGE_MINUTES, REQUIRE_PAYMENT_OR_DEPOSIT, MIN_AI_SCORE
     MAX_BIDS = int(get_setting(conn, "max_bids", str(MAX_BIDS)))
     MAX_AGE_MINUTES = int(get_setting(conn, "max_age", str(MAX_AGE_MINUTES)))
+    MIN_AI_SCORE = int(get_setting(conn, "min_ai_score", str(MIN_AI_SCORE)))
     REQUIRE_PAYMENT_OR_DEPOSIT = get_setting(conn, "require_verified", str(REQUIRE_PAYMENT_OR_DEPOSIT).lower()) == "true"
     paused = get_setting(conn, "paused", "false") == "true"
 
@@ -775,6 +776,11 @@ def process_telegram_commands(conn: sqlite3.Connection) -> bool:
                 set_setting(conn, "require_verified", str(REQUIRE_PAYMENT_OR_DEPOSIT).lower())
                 lbl = "ON (Payment Verified / Deposit Made only)" if REQUIRE_PAYMENT_OR_DEPOSIT else "OFF (All clients)"
                 send_telegram_alert(f"🛡 <b>Verified-Client Filter:</b> {lbl}")
+            elif cmd == "/minscore" and len(parts) == 2 and parts[1].isdigit():
+                val = max(1, min(10, int(parts[1])))
+                MIN_AI_SCORE = val
+                set_setting(conn, "min_ai_score", str(val))
+                send_telegram_alert(f"🧠 <b>AI Judge threshold updated to {val}/10</b> (only projects ≥ {val}/10 will alert).")
             elif cmd == "/mybids":
                 bids = fetch_my_recent_bids(limit=5)
                 if not bids:
@@ -805,7 +811,7 @@ def process_telegram_commands(conn: sqlite3.Connection) -> bool:
                     f"• Deduplicated Projects Tracked: <b>{seen_cnt}</b>\n\n"
                     f"<b>Commands:</b>\n"
                     f"<code>/status</code> · <code>/mybids</code> · <code>/pause</code> · <code>/resume</code>\n"
-                    f"<code>/maxbids 35</code> · <code>/maxage 60</code>"
+                    f"<code>/maxbids 35</code> · <code>/maxage 60</code> · <code>/minscore 7</code>"
                 )
         set_setting(conn, "last_update_id", str(last_uid))
     except Exception as e:
