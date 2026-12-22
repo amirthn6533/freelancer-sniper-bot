@@ -140,6 +140,18 @@ def init_db() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS alerts (
+            project_id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            category TEXT,
+            ai_score INTEGER,
+            bid_count INTEGER,
+            sent_at INTEGER NOT NULL
+        )
+        """
+    )
     conn.commit()
     return conn
 
@@ -855,15 +867,55 @@ def run_once(conn: sqlite3.Connection, dry_run: bool = False, seed_only: bool = 
             sent += 1
         else:
             send_telegram_alert(msg, project_url=ev.url)
+            conn.execute(
+                "INSERT OR IGNORE INTO alerts (project_id, title, category, ai_score, bid_count, sent_at) VALUES (?,?,?,?,?,?)",
+                (ev.project_id, ev.title, ev.category, ev.ai_win_score, ev.bid_count, int(time.time())),
+            )
+            conn.commit()
             log.info("ALERT SENT -> #%s | %s (%s bids, %.0fm ago)", ev.project_id, ev.title, ev.bid_count, ev.age_minutes)
             sent += 1
             time.sleep(1.0)
     return sent
 
 
+def maybe_send_daily_digest(conn: sqlite3.Connection) -> None:
+    """Once per day (~07:00 Sofia / 05:00 UTC): alerts sent, your bids and awards."""
+    now = time.gmtime()
+    today = time.strftime("%Y-%m-%d", now)
+    if now.tm_hour < 5 or get_setting(conn, "last_digest", "") == today:
+        return
+    since = int(time.time()) - 86400
+    rows = conn.execute(
+        "SELECT COUNT(*), COALESCE(AVG(ai_score),0), COALESCE(AVG(bid_count),0) FROM alerts WHERE sent_at >= ?",
+        (since,),
+    ).fetchone()
+    cats = conn.execute(
+        "SELECT category, COUNT(*) FROM alerts WHERE sent_at >= ? GROUP BY category ORDER BY 2 DESC", (since,)
+    ).fetchall()
+    bids = fetch_my_recent_bids(limit=50)
+    day_bids = [b for b in bids if float(b.get("time_submitted") or 0) >= since]
+    awarded = [b for b in bids if b.get("award_status") == "awarded"]
+    cat_txt = ", ".join(f"{c}:{n}" for c, n in cats) or "-"
+    send_telegram_alert(
+        "🗞 <b>Daily Sniper Digest (last 24h)</b>\n"
+        f"• Alerts sent: <b>{rows[0]}</b> (avg AI {rows[1]:.1f}/10, avg bids {rows[2]:.0f})\n"
+        f"• Categories: {html.escape(cat_txt)}\n"
+        f"• Your bids in last 24h: <b>{len(day_bids)}</b>\n"
+        f"• Awarded (recent 50 bids): <b>{len(awarded)}</b>\n\n"
+        + ("💡 0 alerts: try <code>/minscore 6</code> or <code>/maxbids 35</code>." if rows[0] == 0 else "🎯 Bid fast on the top-scored ones!")
+    )
+    set_setting(conn, "last_digest", today)
+
+
 def main() -> None:
     dry_run = "--dry-run" in sys.argv
-    once = "--once" in sys.argv or dry_run
+    loop_secs = 0
+    if "--loop" in sys.argv:
+        try:
+            loop_secs = int(sys.argv[sys.argv.index("--loop") + 1])
+        except (IndexError, ValueError):
+            loop_secs = 270
+    once = "--once" in sys.argv or dry_run or loop_secs > 0
     conn = init_db()
 
     if dry_run:
@@ -887,6 +939,7 @@ def main() -> None:
         )
 
     backoff = POLL_INTERVAL_SECONDS
+    deadline = time.time() + loop_secs
     while True:
         try:
             paused = process_telegram_commands(conn)
@@ -894,7 +947,8 @@ def main() -> None:
                 log.info("Sniper is PAUSED via /pause command. Skipping project poll.")
             else:
                 sent = run_once(conn, dry_run=False)
-                log.info("Poll OK (alerts sent: %d). Next check in %ds.", sent, POLL_INTERVAL_SECONDS)
+                log.info("Poll OK (alerts sent: %d).", sent)
+            maybe_send_daily_digest(conn)
             backoff = POLL_INTERVAL_SECONDS
         except urllib.error.HTTPError as e:
             backoff = min(backoff * 2, 600)
@@ -903,6 +957,12 @@ def main() -> None:
             backoff = min(backoff * 2, 300)
             log.warning("Error during poll: %s. Retrying in %ds.", e, backoff)
 
+        if loop_secs > 0:
+            wait = min(backoff, 60)
+            if time.time() + wait >= deadline:
+                break
+            time.sleep(wait)
+            continue
         if once:
             break
         time.sleep(backoff)

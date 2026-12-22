@@ -13,7 +13,7 @@ concurrency:
 jobs:
   poll:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 6
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,7 +43,7 @@ jobs:
           MAX_BIDS: "25"
           MAX_BIDS_WITH_TRAP: "50"
           MAX_AGE_MINUTES: "45"
-        run: python bot.py --once
+        run: python bot.py --loop 270
 
       - name: Save updated seen_projects.db cache
         uses: actions/cache/save@v4
