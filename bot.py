@@ -131,8 +131,31 @@ def init_db() -> sqlite3.Connection:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_title_hash ON seen_projects(title_hash)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
     conn.commit()
     return conn
+
+
+def get_setting(conn: sqlite3.Connection, key: str, default: str) -> str:
+    cur = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,))
+    row = cur.fetchone()
+    return row[0] if row else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
+    conn.commit()
 
 
 def normalize_title_hash(title: str) -> str:
@@ -544,6 +567,75 @@ def send_telegram_alert(text_html: str, project_url: str | None = None) -> None:
             raise RuntimeError(f"Telegram API error: {res}")
 
 
+def process_telegram_commands(conn: sqlite3.Connection) -> bool:
+    """Reads commands sent by Amir from Telegram (/pause, /resume, /maxbids N, /maxage N, /status).
+    Returns True if bot is currently paused."""
+    global MAX_BIDS, MAX_AGE_MINUTES
+    MAX_BIDS = int(get_setting(conn, "max_bids", str(MAX_BIDS)))
+    MAX_AGE_MINUTES = int(get_setting(conn, "max_age", str(MAX_AGE_MINUTES)))
+    paused = get_setting(conn, "paused", "false") == "true"
+
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return paused
+
+    last_uid = int(get_setting(conn, "last_update_id", "0"))
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates?offset={last_uid + 1}&timeout=0"
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for upd in data.get("result") or []:
+            uid = int(upd.get("update_id", 0))
+            if uid > last_uid:
+                last_uid = uid
+            msg = upd.get("message") or {}
+            chat_id = str((msg.get("chat") or {}).get("id", ""))
+            if chat_id != TELEGRAM_CHAT_ID:
+                continue
+            text = (msg.get("text") or "").strip()
+            if not text.startswith("/"):
+                continue
+            parts = text.split()
+            cmd = parts[0].lower().split("@")[0]
+
+            if cmd == "/pause":
+                paused = True
+                set_setting(conn, "paused", "true")
+                send_telegram_alert("⏸ <b>Sniper Paused.</b> Send <code>/resume</code> anytime to restart alerts.")
+            elif cmd == "/resume":
+                paused = False
+                set_setting(conn, "paused", "false")
+                send_telegram_alert("▶️ <b>Sniper Resumed!</b> Watching for fresh matching projects.")
+            elif cmd == "/maxbids" and len(parts) == 2 and parts[1].isdigit():
+                val = max(5, min(100, int(parts[1])))
+                MAX_BIDS = val
+                set_setting(conn, "max_bids", str(val))
+                send_telegram_alert(f"⚙️ <b>MAX_BIDS updated to {val}</b> (Keyword-trap limit: {MAX_BIDS_WITH_TRAP}).")
+            elif cmd == "/maxage" and len(parts) == 2 and parts[1].isdigit():
+                val = max(10, min(720, int(parts[1])))
+                MAX_AGE_MINUTES = val
+                set_setting(conn, "max_age", str(val))
+                send_telegram_alert(f"⚙️ <b>MAX_AGE_MINUTES updated to {val}m</b>.")
+            elif cmd in ("/status", "/help"):
+                seen_cnt = conn.execute("SELECT COUNT(*) FROM seen_projects").fetchone()[0]
+                state = "⏸ PAUSED" if paused else "✅ ACTIVE (24/7)"
+                ai_state = f"🤖 Gemini ({GEMINI_MODEL})" if GEMINI_API_KEY else "📝 Local Templates"
+                send_telegram_alert(
+                    f"📊 <b>Freelancer Sniper Status</b>\n"
+                    f"• State: <b>{state}</b>\n"
+                    f"• Max Bids: <b>{MAX_BIDS}</b> (Trap: {MAX_BIDS_WITH_TRAP})\n"
+                    f"• Max Age: <b>{MAX_AGE_MINUTES}m</b>\n"
+                    f"• Proposal Engine: <b>{ai_state}</b>\n"
+                    f"• Deduplicated Projects Tracked: <b>{seen_cnt}</b>\n\n"
+                    f"<b>Commands:</b>\n"
+                    f"<code>/status</code> · <code>/pause</code> · <code>/resume</code>\n"
+                    f"<code>/maxbids 35</code> · <code>/maxage 60</code>"
+                )
+        set_setting(conn, "last_update_id", str(last_uid))
+    except Exception as e:
+        log.warning("Telegram command poll skipped: %s", e)
+    return paused
+
+
 # ---------------------------------------------------------------------------
 # Main Loop & Dry-Run CLI
 # ---------------------------------------------------------------------------
@@ -613,8 +705,12 @@ def main() -> None:
     backoff = POLL_INTERVAL_SECONDS
     while True:
         try:
-            sent = run_once(conn, dry_run=False)
-            log.info("Poll OK (alerts sent: %d). Next check in %ds.", sent, POLL_INTERVAL_SECONDS)
+            paused = process_telegram_commands(conn)
+            if paused:
+                log.info("Sniper is PAUSED via /pause command. Skipping project poll.")
+            else:
+                sent = run_once(conn, dry_run=False)
+                log.info("Poll OK (alerts sent: %d). Next check in %ds.", sent, POLL_INTERVAL_SECONDS)
             backoff = POLL_INTERVAL_SECONDS
         except urllib.error.HTTPError as e:
             backoff = min(backoff * 2, 600)
