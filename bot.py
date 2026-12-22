@@ -206,6 +206,7 @@ def fetch_active_projects(limit: int = 30) -> list[dict[str, Any]]:
     headers = {"User-Agent": "AmirFreelancerAlertBot/1.0 (+read-only)"}
     if FREELANCER_OAUTH_TOKEN:
         headers["freelancer-oauth-v1"] = FREELANCER_OAUTH_TOKEN
+        url += "&user_details=true&user_status=true&user_employer_reputation=true&user_country_details=true"
 
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=20) as resp:
@@ -213,7 +214,16 @@ def fetch_active_projects(limit: int = 30) -> list[dict[str, Any]]:
 
     if payload.get("status") != "success":
         raise RuntimeError(f"Freelancer API returned non-success: {payload}")
-    return payload.get("result", {}).get("projects", [])
+    res = payload.get("result", {})
+    projects = res.get("projects", [])
+    users = res.get("users") or {}
+    # Attach owner metadata directly onto each project dict when authenticated
+    if users:
+        for p in projects:
+            oid = str(p.get("owner_id") or "")
+            if oid and oid in users:
+                p["_owner"] = users[oid]
+    return projects
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +251,9 @@ class EvaluatedProject:
     m2_amount: float
     draft: str
     score: int
+    owner_summary: str | None = None
+    payment_verified: bool | None = None
+    deposit_made: bool | None = None
 
 
 def detect_keyword_trap(text: str) -> str | None:
@@ -450,6 +463,29 @@ def evaluate_project(p: dict[str, Any], now_ts: float) -> tuple[EvaluatedProject
     if bid_count > bid_limit:
         return None, f"too many bids ({bid_count} > {bid_limit})"
 
+    # 4b. Authenticated client verification filter (when FREELANCER_OAUTH_TOKEN is set)
+    owner = p.get("_owner") or {}
+    owner_status = owner.get("status") or {}
+    pay_ver: bool | None = owner_status.get("payment_verified") if owner else None
+    dep_made: bool | None = owner_status.get("deposit_made") if owner else None
+    owner_summary: str | None = None
+    if owner:
+        if REQUIRE_PAYMENT_OR_DEPOSIT and not (pay_ver or dep_made):
+            return None, "client not Payment Verified / Deposit Made"
+        country = ((owner.get("location") or {}).get("country") or {}).get("name") or "Unknown"
+        emp_hist = (owner.get("employer_reputation") or {}).get("entire_history") or {}
+        rating = float(emp_hist.get("overall") or 0.0)
+        reviews = int(emp_hist.get("reviews") or 0)
+        badges = []
+        if pay_ver:
+            badges.append("💳 Payment ✅")
+        if dep_made:
+            badges.append("🏦 Deposit ✅")
+        if owner_status.get("identity_verified"):
+            badges.append("🪪 ID ✅")
+        badge_str = " · ".join(badges) if badges else "⚠️ Unverified"
+        owner_summary = f"{rating:.1f}★ ({reviews}) · {country} | {badge_str}"
+
     # 5. Budget & currency
     budget = p.get("budget") or {}
     bmin = float(budget.get("minimum") or 0.0)
@@ -478,6 +514,8 @@ def evaluate_project(p: dict[str, Any], now_ts: float) -> tuple[EvaluatedProject
         score += 15
     if len(hits) >= 3:
         score += 10
+    if pay_ver or dep_made:
+        score += 10
     score = min(100, score)
 
     return (
@@ -500,6 +538,9 @@ def evaluate_project(p: dict[str, Any], now_ts: float) -> tuple[EvaluatedProject
             m2_amount=m2,
             draft=draft,
             score=score,
+            owner_summary=owner_summary,
+            payment_verified=pay_ver,
+            deposit_made=dep_made,
         ),
         "ok",
     )
@@ -527,13 +568,25 @@ def format_telegram_message(ev: EvaluatedProject) -> str:
     ]
     if ev.keyword_trap:
         lines.append(f"🔑 <b>KEYWORD TRAP DETECTED:</b> <code>{html.escape(ev.keyword_trap)}</code>")
+    if ev.owner_summary:
+        lines.append(f"👤 <b>Client:</b> {html.escape(ev.owner_summary)}")
 
+    verify_hint = (
+        ""
+        if ev.owner_summary
+        else "⚠️ <i>Check Payment Verified / Deposit Made before clicking Place Bid!</i>"
+    )
     lines.extend(
         [
             "",
             f"💵 <b>Bid:</b> <code>{ev.suggested_bid:,.0f}</code> {ev.currency_code}{rate_suffix}"
             + ("" if ev.is_hourly else f" | <b>M1:</b> <code>{ev.m1_amount:,.0f}</code> | <b>M2:</b> <code>{ev.m2_amount:,.0f}</code>"),
-            "⚠️ <i>Check Payment Verified / Deposit Made before clicking Place Bid!</i>",
+        ]
+    )
+    if verify_hint:
+        lines.append(verify_hint)
+    lines.extend(
+        [
             "",
             "📋 <b>Tap Box Below to Copy Proposal:</b>",
             f"<pre>{html.escape(ev.draft)}</pre>",
@@ -568,11 +621,12 @@ def send_telegram_alert(text_html: str, project_url: str | None = None) -> None:
 
 
 def process_telegram_commands(conn: sqlite3.Connection) -> bool:
-    """Reads commands sent by Amir from Telegram (/pause, /resume, /maxbids N, /maxage N, /status).
+    """Reads commands sent by Amir from Telegram (/pause, /resume, /maxbids N, /maxage N, /verified on|off, /status).
     Returns True if bot is currently paused."""
-    global MAX_BIDS, MAX_AGE_MINUTES
+    global MAX_BIDS, MAX_AGE_MINUTES, REQUIRE_PAYMENT_OR_DEPOSIT
     MAX_BIDS = int(get_setting(conn, "max_bids", str(MAX_BIDS)))
     MAX_AGE_MINUTES = int(get_setting(conn, "max_age", str(MAX_AGE_MINUTES)))
+    REQUIRE_PAYMENT_OR_DEPOSIT = get_setting(conn, "require_verified", str(REQUIRE_PAYMENT_OR_DEPOSIT).lower()) == "true"
     paused = get_setting(conn, "paused", "false") == "true"
 
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -615,20 +669,31 @@ def process_telegram_commands(conn: sqlite3.Connection) -> bool:
                 MAX_AGE_MINUTES = val
                 set_setting(conn, "max_age", str(val))
                 send_telegram_alert(f"⚙️ <b>MAX_AGE_MINUTES updated to {val}m</b>.")
+            elif cmd == "/verified" and len(parts) == 2 and parts[1].lower() in ("on", "off"):
+                REQUIRE_PAYMENT_OR_DEPOSIT = parts[1].lower() == "on"
+                set_setting(conn, "require_verified", str(REQUIRE_PAYMENT_OR_DEPOSIT).lower())
+                lbl = "ON (Payment Verified / Deposit Made only)" if REQUIRE_PAYMENT_OR_DEPOSIT else "OFF (All clients)"
+                send_telegram_alert(f"🛡 <b>Verified-Client Filter:</b> {lbl}")
             elif cmd in ("/status", "/help"):
                 seen_cnt = conn.execute("SELECT COUNT(*) FROM seen_projects").fetchone()[0]
                 state = "⏸ PAUSED" if paused else "✅ ACTIVE (24/7)"
                 ai_state = f"🤖 Gemini ({GEMINI_MODEL})" if GEMINI_API_KEY else "📝 Local Templates"
+                ver_state = (
+                    ("🛡 ON (Payment/Deposit only)" if REQUIRE_PAYMENT_OR_DEPOSIT else "🔓 OFF")
+                    if FREELANCER_OAUTH_TOKEN
+                    else "⏳ Needs FREELANCER_OAUTH_TOKEN"
+                )
                 send_telegram_alert(
                     f"📊 <b>Freelancer Sniper Status</b>\n"
                     f"• State: <b>{state}</b>\n"
                     f"• Max Bids: <b>{MAX_BIDS}</b> (Trap: {MAX_BIDS_WITH_TRAP})\n"
                     f"• Max Age: <b>{MAX_AGE_MINUTES}m</b>\n"
+                    f"• Verified Filter: <b>{ver_state}</b>\n"
                     f"• Proposal Engine: <b>{ai_state}</b>\n"
                     f"• Deduplicated Projects Tracked: <b>{seen_cnt}</b>\n\n"
                     f"<b>Commands:</b>\n"
                     f"<code>/status</code> · <code>/pause</code> · <code>/resume</code>\n"
-                    f"<code>/maxbids 35</code> · <code>/maxage 60</code>"
+                    f"<code>/maxbids 35</code> · <code>/maxage 60</code> · <code>/verified on</code>"
                 )
         set_setting(conn, "last_update_id", str(last_uid))
     except Exception as e:

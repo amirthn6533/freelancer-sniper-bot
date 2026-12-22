@@ -36,6 +36,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FREELANCER_OAUTH_TOKEN: ${{ secrets.FREELANCER_OAUTH_TOKEN }}
+          REQUIRE_PAYMENT_OR_DEPOSIT: "true"
           GEMINI_MODEL: gemini-2.5-flash
           MAX_BIDS: "25"
           MAX_BIDS_WITH_TRAP: "50"
