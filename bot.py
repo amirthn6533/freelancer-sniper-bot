@@ -57,7 +57,8 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 FREELANCER_OAUTH_TOKEN = os.getenv("FREELANCER_OAUTH_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+MIN_AI_SCORE = int(os.getenv("MIN_AI_SCORE", "6"))
 
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "90"))
 MAX_BIDS = int(os.getenv("MAX_BIDS", "25"))
@@ -226,6 +227,56 @@ def fetch_active_projects(limit: int = 30) -> list[dict[str, Any]]:
     return projects
 
 
+_SELF_USER_ID: int | None = None
+
+
+def get_self_user_id() -> int | None:
+    global _SELF_USER_ID
+    if _SELF_USER_ID is not None or not FREELANCER_OAUTH_TOKEN:
+        return _SELF_USER_ID
+    try:
+        req = urllib.request.Request(
+            "https://www.freelancer.com/api/users/0.1/self/",
+            headers={"freelancer-oauth-v1": FREELANCER_OAUTH_TOKEN, "User-Agent": "AmirFreelancerAlertBot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        uid = (data.get("result") or {}).get("id")
+        if uid:
+            _SELF_USER_ID = int(uid)
+    except Exception as e:
+        log.warning("Could not fetch self user id: %s", e)
+    return _SELF_USER_ID
+
+
+def fetch_my_recent_bids(limit: int = 10) -> list[dict[str, Any]]:
+    uid = get_self_user_id()
+    if not uid or not FREELANCER_OAUTH_TOKEN:
+        return []
+    try:
+        url = (
+            f"https://www.freelancer.com/api/projects/0.1/bids/"
+            f"?bidders[]={uid}&limit={limit}&project_details=true"
+        )
+        req = urllib.request.Request(
+            url,
+            headers={"freelancer-oauth-v1": FREELANCER_OAUTH_TOKEN, "User-Agent": "AmirFreelancerAlertBot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        res = data.get("result") or {}
+        bids = res.get("bids") or []
+        projs = res.get("projects") or {}
+        for b in bids:
+            pid_str = str(b.get("project_id") or "")
+            if pid_str in projs:
+                b["_project"] = projs[pid_str]
+        return bids
+    except Exception as e:
+        log.warning("Could not fetch recent bids: %s", e)
+        return []
+
+
 # ---------------------------------------------------------------------------
 # Filtering, Keyword Trap Detection & Tailored Proposal Drafts
 # ---------------------------------------------------------------------------
@@ -254,6 +305,9 @@ class EvaluatedProject:
     owner_summary: str | None = None
     payment_verified: bool | None = None
     deposit_made: bool | None = None
+    upgrade_badges: str | None = None
+    ai_win_score: int | None = None
+    ai_verdict: str | None = None
 
 
 def detect_keyword_trap(text: str) -> str | None:
@@ -307,26 +361,34 @@ def compute_competitive_bid(bmin: float, bmax: float, bavg: float) -> tuple[floa
     return float(bid), float(m1), float(m2)
 
 
-def generate_ai_draft(title: str, desc: str, keyword_trap: str | None) -> str | None:
-    """Calls Gemini REST API (free tier) to write a 100% project-specific 70-90 word proposal."""
+def generate_ai_eval_and_draft(
+    title: str, desc: str, budget_text: str, bid_count: int, keyword_trap: str | None
+) -> tuple[int | None, str | None, str | None]:
+    """Calls Gemini REST API once to (1) judge win-probability 1-10 and (2) write Amir's 65-90w proposal."""
     if not GEMINI_API_KEY:
-        return None
+        return None, None, None
     trap_rule = (
-        f'- Start the VERY FIRST LINE with the exact keyword trap: "{keyword_trap}" followed by a blank line.\n'
+        f'- Start the VERY FIRST LINE of proposal with the exact keyword trap: "{keyword_trap}" followed by a blank line.\n'
         if keyword_trap
         else ""
     )
     prompt = (
-        "Write a Freelancer.com bid proposal for Amir (Python, Automation, Scraping, AI/RAG, Bots, APIs, QA developer).\n"
-        "STRICT RULES:\n"
+        "You are an expert freelance bid advisor for Amir (Python, Automation, Web Scraping, AI/RAG, Telegram/WhatsApp Bots, FastAPI/Flask APIs, Playwright/Pytest QA).\n"
+        "Analyze this Freelancer.com project and return STRICT JSON ONLY (no markdown fences) with keys:\n"
+        '{"win_score": <int 1-10>, "verdict": "<max 12 words explaining fit/risk>", "proposal": "<65-90 word proposal>"}\n\n'
+        "SCORING RULES for win_score:\n"
+        "- 8-10: Clear Python/AI/Scraping/Bot/API/QA scope, sane budget, realistic deliverable, non-scam.\n"
+        "- 6-7: Decent match with minor ambiguity.\n"
+        "- 1-5: Scam/homework/impossible budget (e.g. $20 full SaaS)/off-stack (WordPress/iOS/hardware/graphic design).\n\n"
+        "PROPOSAL STRICT RULES:\n"
         f"{trap_rule}"
         "- Total length: 65 to 90 words MAX. Short, natural, human tone.\n"
         "- Line 1-2: Directly address the single most specific technical detail in the client's brief (NO generic 'Dear Sir' or 'I have 5 years experience').\n"
         "- Mention a quick free mini-sample/test upfront in chat AND that you're happy to offer a good discount once we review the details.\n"
-        "- DO NOT mention any dollar/rupee/euro price number inside the text.\n"
+        "- DO NOT mention any dollar/rupee/euro price number inside the proposal text.\n"
         "- DO NOT beg for a 5-star review or say 'I am new on Freelancer'.\n"
-        "- End directly with 2 short, practical questions NOT already answered in the client's brief.\n"
-        "- Output ONLY the plain proposal text (no markdown bold, no quotes, no commentary).\n\n"
+        "- End directly with 2 short, practical questions NOT already answered in the brief.\n\n"
+        f"BUDGET: {budget_text} | CURRENT BIDS: {bid_count}\n"
         f"PROJECT TITLE: {title}\n"
         f"PROJECT DESCRIPTION:\n{desc[:2500]}"
     )
@@ -366,21 +428,29 @@ def generate_ai_draft(title: str, desc: str, keyword_trap: str | None) -> str | 
                     .get("parts", [{}])[0]
                     .get("text", "")
                 )
-            text = text.strip()
-            if text and len(text.split()) >= 25:
-                log.info("Generated custom AI proposal via %s", model_name)
-                return text
+            raw = text.strip()
+            raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
+            raw = re.sub(r"\s*```$", "", raw)
+            parsed = json.loads(raw)
+            win_score = int(parsed.get("win_score", 7))
+            verdict = str(parsed.get("verdict") or "").strip()[:120]
+            proposal = str(parsed.get("proposal") or "").strip()
+            if proposal and len(proposal.split()) >= 25:
+                log.info("Gemini (%s) judged %d/10 — %s", model_name, win_score, verdict)
+                return win_score, verdict, proposal
         except Exception as e:
-            log.warning("Gemini model %s unavailable (%s); trying next...", model_name, e)
-    return None
+            log.warning("Gemini model %s unavailable/parse error (%s); trying next...", model_name, e)
+    return None, None, None
 
 
-def build_draft(category: str, title: str, desc: str, keyword_trap: str | None) -> str:
-    """Uses Gemini AI for a 100% project-specific draft when GEMINI_API_KEY is set,
+def build_draft(
+    category: str, title: str, desc: str, budget_text: str, bid_count: int, keyword_trap: str | None
+) -> tuple[int | None, str | None, str]:
+    """Uses Gemini AI for win-score + project-specific draft when GEMINI_API_KEY is set,
     falling back cleanly to Amir's approved short human templates."""
-    ai_text = generate_ai_draft(title, desc, keyword_trap)
+    ai_score, ai_verdict, ai_text = generate_ai_eval_and_draft(title, desc, budget_text, bid_count, keyword_trap)
     if ai_text:
-        return ai_text
+        return ai_score, ai_verdict, ai_text
     prefix = f"{keyword_trap}\n\n" if keyword_trap else ""
 
     templates = {
@@ -427,7 +497,7 @@ def build_draft(category: str, title: str, desc: str, keyword_trap: str | None) 
             "2) Do you have any existing scripts or sample files I should integrate with?"
         ),
     }
-    return prefix + templates.get(category, templates["python_api"])
+    return None, None, prefix + templates.get(category, templates["python_api"])
 
 
 def evaluate_project(p: dict[str, Any], now_ts: float) -> tuple[EvaluatedProject | None, str]:
@@ -495,12 +565,34 @@ def evaluate_project(p: dict[str, Any], now_ts: float) -> tuple[EvaluatedProject
     cur_sign = cur.get("sign") or "$"
     is_hourly = p.get("type") == "hourly"
 
+    # 5b. Paid client upgrade badges (guaranteed serious/verified buyers)
+    up = p.get("upgrades") or {}
+    up_badges: list[str] = []
+    if up.get("urgent") or p.get("urgent"):
+        up_badges.append("🔥 URGENT")
+    if up.get("featured") or p.get("featured"):
+        up_badges.append("⭐ FEATURED")
+    if up.get("NDA"):
+        up_badges.append("🔒 NDA")
+    if up.get("recruiter"):
+        up_badges.append("👔 RECRUITER")
+    if up.get("assisted") or p.get("assisted"):
+        up_badges.append("🛡 ASSISTED")
+    prepaid = p.get("active_prepaid_milestone") or up.get("active_prepaid_milestone") or {}
+    if isinstance(prepaid, dict) and prepaid.get("amount"):
+        up_badges.append("💰 PREPAID")
+    upgrade_badges = " · ".join(up_badges) if up_badges else None
+
     seo_url = (p.get("seo_url") or "").lstrip("/")
     url = f"https://www.freelancer.com/projects/{seo_url}/details" if seo_url else f"https://www.freelancer.com/projects/{pid}/details"
 
     category = classify_category(combined_lower)
     sug_bid, m1, m2 = compute_competitive_bid(bmin, bmax, bid_avg)
-    draft = build_draft(category, title, desc, trap)
+    budget_text = f"{cur_sign}{bmin:,.0f}-{cur_sign}{bmax:,.0f} {cur_code}" + ("/hr" if is_hourly else "")
+    ai_win_score, ai_verdict, draft = build_draft(category, title, desc, budget_text, bid_count, trap)
+
+    if ai_win_score is not None and ai_win_score < MIN_AI_SCORE:
+        return None, f"AI judge rejected ({ai_win_score}/10 < {MIN_AI_SCORE}: {ai_verdict})"
 
     # Quality score (0-100) for prioritizing alerts
     score = 50
@@ -514,7 +606,9 @@ def evaluate_project(p: dict[str, Any], now_ts: float) -> tuple[EvaluatedProject
         score += 15
     if len(hits) >= 3:
         score += 10
-    if pay_ver or dep_made:
+    if pay_ver or dep_made or upgrade_badges:
+        score += 12
+    if ai_win_score is not None and ai_win_score >= 8:
         score += 10
     score = min(100, score)
 
@@ -541,6 +635,9 @@ def evaluate_project(p: dict[str, Any], now_ts: float) -> tuple[EvaluatedProject
             owner_summary=owner_summary,
             payment_verified=pay_ver,
             deposit_made=dep_made,
+            upgrade_badges=upgrade_badges,
+            ai_win_score=ai_win_score,
+            ai_verdict=ai_verdict,
         ),
         "ok",
     )
@@ -568,8 +665,12 @@ def format_telegram_message(ev: EvaluatedProject) -> str:
     ]
     if ev.keyword_trap:
         lines.append(f"🔑 <b>KEYWORD TRAP DETECTED:</b> <code>{html.escape(ev.keyword_trap)}</code>")
+    if ev.upgrade_badges:
+        lines.append(f"🏅 <b>Paid Client Badges:</b> {html.escape(ev.upgrade_badges)}")
     if ev.owner_summary:
         lines.append(f"👤 <b>Client:</b> {html.escape(ev.owner_summary)}")
+    if ev.ai_win_score is not None:
+        lines.append(f"🧠 <b>AI Fit:</b> {ev.ai_win_score}/10 — <i>{html.escape(ev.ai_verdict or '')}</i>")
 
     verify_hint = (
         ""
@@ -674,26 +775,37 @@ def process_telegram_commands(conn: sqlite3.Connection) -> bool:
                 set_setting(conn, "require_verified", str(REQUIRE_PAYMENT_OR_DEPOSIT).lower())
                 lbl = "ON (Payment Verified / Deposit Made only)" if REQUIRE_PAYMENT_OR_DEPOSIT else "OFF (All clients)"
                 send_telegram_alert(f"🛡 <b>Verified-Client Filter:</b> {lbl}")
+            elif cmd == "/mybids":
+                bids = fetch_my_recent_bids(limit=5)
+                if not bids:
+                    send_telegram_alert("📭 No recent bids found (or Freelancer token not configured).")
+                else:
+                    blines = ["📋 <b>Your Last 5 Freelancer Bids (@amirt60)</b>\n"]
+                    for b in bids:
+                        proj = b.get("_project") or {}
+                        ptitle = (proj.get("title") or f"Project #{b.get('project_id')}")[:55]
+                        amt = b.get("amount", 0)
+                        cur = (proj.get("currency") or {}).get("code", "")
+                        aw = b.get("award_status")
+                        st = "🏆 AWARDED" if aw == "awarded" else ("❌ Revoked" if aw == "revoked" else "⏳ Pending")
+                        blines.append(f"• <b>{html.escape(ptitle)}</b> — {amt:,.0f} {cur} ({st})")
+                    send_telegram_alert("\n".join(blines))
             elif cmd in ("/status", "/help"):
                 seen_cnt = conn.execute("SELECT COUNT(*) FROM seen_projects").fetchone()[0]
                 state = "⏸ PAUSED" if paused else "✅ ACTIVE (24/7)"
-                ai_state = f"🤖 Gemini ({GEMINI_MODEL})" if GEMINI_API_KEY else "📝 Local Templates"
-                ver_state = (
-                    ("🛡 ON (Payment/Deposit only)" if REQUIRE_PAYMENT_OR_DEPOSIT else "🔓 OFF")
-                    if FREELANCER_OAUTH_TOKEN
-                    else "⏳ Needs FREELANCER_OAUTH_TOKEN"
-                )
+                ai_state = f"🤖 Gemini ({GEMINI_MODEL}, min {MIN_AI_SCORE}/10)" if GEMINI_API_KEY else "📝 Local Templates"
+                auth_state = "✅ Connected (@amirt60)" if FREELANCER_OAUTH_TOKEN else "⏳ Public API only"
                 send_telegram_alert(
                     f"📊 <b>Freelancer Sniper Status</b>\n"
                     f"• State: <b>{state}</b>\n"
+                    f"• Freelancer Auth: <b>{auth_state}</b>\n"
                     f"• Max Bids: <b>{MAX_BIDS}</b> (Trap: {MAX_BIDS_WITH_TRAP})\n"
                     f"• Max Age: <b>{MAX_AGE_MINUTES}m</b>\n"
-                    f"• Verified Filter: <b>{ver_state}</b>\n"
-                    f"• Proposal Engine: <b>{ai_state}</b>\n"
+                    f"• AI Judge & Writer: <b>{ai_state}</b>\n"
                     f"• Deduplicated Projects Tracked: <b>{seen_cnt}</b>\n\n"
                     f"<b>Commands:</b>\n"
-                    f"<code>/status</code> · <code>/pause</code> · <code>/resume</code>\n"
-                    f"<code>/maxbids 35</code> · <code>/maxage 60</code> · <code>/verified on</code>"
+                    f"<code>/status</code> · <code>/mybids</code> · <code>/pause</code> · <code>/resume</code>\n"
+                    f"<code>/maxbids 35</code> · <code>/maxage 60</code>"
                 )
         set_setting(conn, "last_update_id", str(last_uid))
     except Exception as e:
@@ -709,13 +821,14 @@ def process_telegram_commands(conn: sqlite3.Connection) -> bool:
 def run_once(conn: sqlite3.Connection, dry_run: bool = False, seed_only: bool = False) -> int:
     now_ts = time.time()
     projects = fetch_active_projects(limit=30)
+    already_bid_ids = {int(b.get("project_id", 0)) for b in fetch_my_recent_bids(limit=25)} if not seed_only else set()
     sent = 0
     for p in projects:
         pid = int(p.get("id", 0))
         title = (p.get("title") or "").strip()
         if not pid or not title:
             continue
-        if is_seen(conn, pid, title):
+        if pid in already_bid_ids or is_seen(conn, pid, title):
             continue
 
         if seed_only:
