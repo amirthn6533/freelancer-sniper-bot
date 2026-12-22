@@ -1,0 +1,50 @@
+name: Freelancer Telegram Sniper (24/7)
+
+on:
+  schedule:
+    # Runs every 5 minutes (fastest GitHub Actions cron schedule)
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: freelancer-sniper
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore seen_projects.db cache
+        uses: actions/cache/restore@v4
+        with:
+          path: seen_projects.db
+          key: seen-db-${{ github.run_id }}
+          restore-keys: |
+            seen-db-
+
+      - name: Run Freelancer Sniper once
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-2.5-flash
+          MAX_BIDS: "25"
+          MAX_BIDS_WITH_TRAP: "50"
+          MAX_AGE_MINUTES: "45"
+        run: python bot.py --once
+
+      - name: Save updated seen_projects.db cache
+        uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: seen_projects.db
+          key: seen-db-${{ github.run_id }}
